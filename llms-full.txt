@@ -18102,6 +18102,93 @@ The settings apply to:
 
 ---
 
+## Configurable zero-cost posting checks
+
+**Goal:** Functional  
+**Developer:** [Heng Sin Low](https://github.com/hengsin)  
+**Feature Ticket:** [IDEMPIERE-7223](https://idempiere.atlassian.net/browse/IDEMPIERE-7223)  
+**Version:** iDempiere 13
+
+### The problem
+
+Previously, when posting a Material Shipment (`Doc_InOut`) or Physical Inventory (`Doc_Inventory`) for a stocked Product with zero or missing cost, iDempiere only allowed posting at zero cost if a processed `M_CostDetail` record existed with `Amt = 0.00`, `Qty > 0`, and either `C_OrderLine_ID > 0` or `C_InvoiceLine_ID > 0` (introduced in [IDEMPIERE-216](https://idempiere.atlassian.net/browse/IDEMPIERE-216) and [IDEMPIERE-6600](https://idempiere.atlassian.net/browse/IDEMPIERE-6600)). For Material Receipt (`Doc_InOut`), zero cost was only allowed when a linked Purchase Order line had `PriceActual = 0`.
+
+This fixed behavior had three gaps:
+
+1. **Not configurable:** Tenants that require strict non-zero cost enforcement could not disable the zero-cost Purchase Order or Vendor Invoice fallback.
+2. **Zero-cost production not handled:** When a stocked BOM Product was produced with zero cost (`M_CostDetail` with `M_ProductionLine_ID > 0`, `Amt = 0.00`, `Qty > 0`, and `Processed = 'Y'`), subsequent Material Shipment or Physical Inventory postings failed with `No Costs for <Product>`.
+3. **Free purchase price lists not handled:** When a stocked Product was listed only on active purchase Price Lists with Standard Price (`PriceStd`) and List Price (`PriceList`) equal to `0`, Material Shipment, Physical Inventory, and Material Receipt without a Purchase Order line (for example, under Standard Costing) failed with `No Costs for <Product>` or `Resubmit - No Costs for <Product>`.
+
+### What changed
+
+Three Tenant-level System Configurator keys control how iDempiere decides whether a stocked Product with zero or missing cost can post at zero cost:
+
+1. **Zero-cost Purchase Order or Vendor Invoice check (`CHECK_ZERO_COST_PO_FOR_ZERO_COST_POSTING`):** Defaults to `Y` to preserve existing behavior. Set it to `N` to disable this check for Material Shipment and Physical Inventory. Zero-cost posting can still be allowed by the production and free purchase price list checks when those keys are `Y`. This key does not control the Material Receipt check for a linked zero-price Purchase Order line.
+2. **Zero-cost Production check (`CHECK_ZERO_COST_PRODUCTION_FOR_ZERO_COST_POSTING`):** Defaults to `N`. When set to `Y`, Material Shipment and Physical Inventory allow zero-cost posting if a processed zero-cost production cost detail (`M_ProductionLine_ID > 0`, `Amt = 0.00`, `Qty > 0`, `Processed = 'Y'`) exists for the Product.
+3. **Free purchase price list check (`CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING`):** Defaults to `N`. When set to `Y`, Material Shipment, Physical Inventory, and Material Receipt (when no Purchase Order line is linked) allow zero-cost posting if the Product has at least one active effective purchase Price List version as of the document accounting date (`DateAcct`) with both Standard Price (`PriceStd`) and List Price (`PriceList`) equal to `0`, and no active effective purchase Price List version with a positive Standard Price or List Price.
+
+#### Document posting behavior
+
+- **Material Shipment (`Doc_InOut`) and Physical Inventory (`Doc_Inventory`):** For stocked Products with zero or `null` cost, iDempiere evaluates the enabled checks in order (Purchase Order or Vendor Invoice cost detail, Production cost detail, free purchase Price List) and allows posting with zero cost on the first match.
+- **Material Receipt (`Doc_InOut`):** When costs are zero or `null`, iDempiere first checks whether the receipt line links to a Purchase Order line with `PriceActual = 0` (existing behavior). If no Purchase Order line is linked (`orderLine == null`) and `CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING` is `Y`, iDempiere checks for a free purchase Price List as of the receipt's accounting date and allows posting with zero cost when matched. A Purchase Order line with a positive price is not overridden by the free purchase Price List check. For Average PO, Average Invoice, Last PO Price, and batch-lot Standard Costing, a receipt line without a Purchase Order line fails with a required-order-line error before this check runs. Link a Purchase Order line to such receipts.
+
+### How to set it up
+
+#### Configure zero-cost posting checks
+
+1. Log in as System Administrator (to change the system-wide default) or Tenant Administrator (to override for a specific Tenant).
+2. Open the **System Configurator** window.
+3. Search for the key you want to change (for example, `CHECK_ZERO_COST_PRODUCTION_FOR_ZERO_COST_POSTING`), or create a Tenant-level record with the same **Name** (`Name`).
+4. Set **Configured Value** (`Value`) to `Y` to enable the check or `N` to disable it.
+5. Save the record and run **Cache Reset** if the server is already running.
+
+#### Configure a free purchase price list
+
+To allow zero-cost posting for a free stocked Product using `CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING`:
+
+1. Enable `CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING` (`Y`) in the **System Configurator** window.
+2. Open the **Price List** window and select or create an active purchase Price List (**Sales Price list** unchecked).
+3. Go to the **Price List** => **Version** subtab and ensure an active version exists with **Valid from** (`ValidFrom`) on or before the document's accounting date.
+4. Go to the **Price List** => **Version** => **Product Price** subtab, add the Product, and set **Standard Price** (`PriceStd`) and **List Price** (`PriceList`) to `0`.
+5. Confirm that the Product does not have a positive **Standard Price** or **List Price** on any other active effective purchase Price List version for that accounting date.
+
+### Configuration
+
+All three keys have **Configuration Level** (`ConfigurationLevel`) set to **Tenant** (`C`), so each Tenant can override the System defaults.
+
+| System Configurator key | Default | Level | What it does |
+| --- | --- | --- | --- |
+| `CHECK_ZERO_COST_PO_FOR_ZERO_COST_POSTING` | `Y` | Tenant | Checks for a processed zero-cost Purchase Order or Vendor Invoice `M_CostDetail` before failing zero-cost posting on Material Shipment and Physical Inventory. |
+| `CHECK_ZERO_COST_PRODUCTION_FOR_ZERO_COST_POSTING` | `N` | Tenant | Checks for a processed zero-cost Production `M_CostDetail` before failing zero-cost posting on Material Shipment and Physical Inventory. |
+| `CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING` | `N` | Tenant | Checks for an active effective zero-price purchase Price List (with no active effective positive purchase price) before failing zero-cost posting on Material Shipment, Material Receipt (without a Purchase Order line), and Physical Inventory. |
+
+### Technical notes
+
+- **New `DocCostHelper` utility class:** `org.idempiere.acct.doc.DocCostHelper` centralizes the zero-cost checks shared by `Doc_InOut` and `Doc_Inventory`, and can be reused by custom `Doc` implementations:
+  - `DocCostHelper.isWithZeroCost(Doc doc, MProduct product)`
+  - `DocCostHelper.isWithZeroCost(Doc doc, MProduct product, MAcctSchema as)`
+  - `DocCostHelper.isWithZeroCost(Doc doc, MProduct product, MAcctSchema as, int AD_Org_ID)`
+  - `DocCostHelper.isWithFreePurchasePriceList(Doc doc, int M_Product_ID)`
+  - `DocCostHelper.isWithFreePurchasePriceList(int AD_Client_ID, int M_Product_ID, Timestamp dateAcct, String trxName)`
+- **New `MSysConfig` constants:** `org.compiere.model.MSysConfig` defines `CHECK_ZERO_COST_PO_FOR_ZERO_COST_POSTING`, `CHECK_ZERO_COST_PRODUCTION_FOR_ZERO_COST_POSTING`, and `CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING`.
+- **Accounting schema and Organization scoping:** `DocCostHelper.isWithZeroCost` runs within `doc.getTrxName()` and scopes `M_CostDetail` queries to `C_AcctSchema_ID` when an accounting schema is available. When the Product's costing level is Organization (`MAcctSchema.COSTINGLEVEL_Organization`) and `AD_Org_ID > 0`, queries are also scoped to `AD_Org_ID`. `Doc_InOut` and `Doc_Inventory` pass `line.getAD_Org_ID()`.
+- **Effective Price List version selection:** `DocCostHelper.isWithFreePurchasePriceList` evaluates active purchase Price Lists (`IsSOPriceList = 'N'`) for the document's `AD_Client_ID` as of `TimeUtil.getDay(dateAcct)`. For each Price List, only the latest active version with `TRUNC(ValidFrom) <= date` is considered (breaking same-day ties by the highest `M_PriceList_Version_ID`). Superseded versions and future versions do not affect the result.
+
+### Migration impact
+
+Migration script `202611201645_IDEMPIERE-7223.sql` inserts the three `AD_SysConfig` records. Existing behavior is preserved by default because `CHECK_ZERO_COST_PO_FOR_ZERO_COST_POSTING` defaults to `Y`, while `CHECK_ZERO_COST_PRODUCTION_FOR_ZERO_COST_POSTING` and `CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING` default to `N`.
+
+One detail changes for existing installations: the `M_CostDetail` lookup is now scoped to `C_AcctSchema_ID` and, when the Product uses Organization costing level, to the line's `AD_Org_ID`. Zero-cost records from a different accounting schema or Organization no longer permit zero-cost posting in another schema or Organization.
+
+### Related tickets
+
+- [IDEMPIERE-7223](https://idempiere.atlassian.net/browse/IDEMPIERE-7223)
+- [IDEMPIERE-6600](https://idempiere.atlassian.net/browse/IDEMPIERE-6600)
+- [IDEMPIERE-216](https://idempiere.atlassian.net/browse/IDEMPIERE-216)
+- Pull Request: [#3484](https://github.com/idempiere/idempiere/pull/3484)
+
+---
+
 ## Create view components from a database view
 
 **Goal:** Technical  
@@ -19402,6 +19489,82 @@ When a ledger of accounts are printed, we can see the business partner column an
 
 ---
 
+## Automatic parent record context in breadcrumb
+
+**Goal:** User Experience  
+**Developer:** [Heng Sin Low](https://github.com/hengsin)  
+**Feature Ticket:** [IDEMPIERE-7245](https://idempiere.atlassian.net/browse/IDEMPIERE-7245)
+**Version:** iDempiere 14
+
+### The problem
+
+When you navigate from a header tab (such as Sales Order) into a subtab (such as Order Line), iDempiere hides the parent tab panel and displays only tab names in the breadcrumb bar (`Order > Order Line`). Important header information such as the document number, Business Partner, date, total amount, and document status is no longer visible while editing detail rows.
+
+Quick Info (`AD_StatusLine`) in the right sidebar can show parent details, but it requires manual configuration for each window and disappears whenever you collapse the sidebar or work on a narrow screen.
+
+### What changed
+
+`ADWindow` now surfaces parent record context automatically in the breadcrumb bar for every window, with no Application Dictionary or database configuration required.
+
+#### Inline parent summary
+
+Each ancestor link in the breadcrumb bar displays a concise record summary beside the tab name, for example `Order (80000 - Joe Block) > Order Line`.
+
+- **All parent tab levels** use their table's `IsIdentifier` columns (`MTable.getIdentifierColumns()`), falling back to `DocumentNo`, `Value`, and `Name`.
+- Long summaries are truncated with an ellipsis (`40` characters by default) and constrained with CSS (`max-width`) so the record navigation toolbar stays intact on desktop and mobile screens.
+
+#### Detail popover
+
+Each ancestor link provides a read-only popover card showing key fields from that parent record:
+
+- **Desktop hover:** Pointing at a parent breadcrumb link opens the popover after a `400` ms delay. Moving the pointer into the popover keeps it open, and moving away closes it after `350` ms.
+- **Click or tap icon:** A small info icon next to each parent link toggles the popover immediately on click or tap, which also works on mobile devices. A click-opened popover stays open until you click outside, press Escape, click the icon again, or switch tabs.
+- **Parent navigation preserved:** Clicking the parent breadcrumb link itself always navigates back to that parent tab and closes any open popover.
+
+The popover builds its content on demand from the live parent `GridTab`:
+
+1. It collects up to `12` deduplicated, displayed, non-empty fields in priority order: `IsIdentifier` columns first, then `IsSelectionColumn` fields (ordered by `SeqNoSelection`), then `IsDisplayedGrid` fields (ordered by `SeqNoGrid`, falling back to `IsDisplayed` fields if empty) to fill the remaining slots.
+2. It excludes hidden, encrypted, obscured, button, heading, HTML, binary, image, chart, dashboard, selection grid, JSON, `AD_Client_ID`, and non-identifier primary key fields.
+3. It formats lookup values, multi-select fields, dates, numbers, and `YesNo` fields automatically.
+4. If the parent tab defines a Status Line (`AD_StatusLine`), the sanitized status line appears in the popover footer.
+
+#### Live refresh
+
+When you save, delete, or refresh records on a subtab and iDempiere refreshes parent tabs (`refreshParentTabs()`), the breadcrumb updates inline parent summaries in place (for example, an updated `GrandTotal` on a Sales Order). Plain row navigation within a subtab triggers no extra database queries.
+
+### How to use it
+
+No setup is needed. The feature works automatically across all standard and custom windows.
+
+1. Open the Sales Order window and select an existing Sales Order record.
+2. Navigate into the Sales Order window => Order Line subtab.
+3. Confirm that the breadcrumb shows the parent order summary inline beside the `Order` link and an info icon next to it.
+4. Hover over the `Order` link on desktop, or click the info icon on desktop or mobile, to inspect key header fields in the popover card.
+5. Edit an Order Line quantity or price and save to see the parent summary update in the breadcrumb.
+6. Click the `Order` breadcrumb link to return to the header tab.
+
+![Breadcrumb inline parent summary](/img/docs/new-features/breadcrumb_parent_context.png)
+
+![Breadcrumb parent detail popup](/img/docs/new-features/breadcrumb_parent_context_popup.png)
+
+### Technical notes
+
+- `org.adempiere.webui.adwindow.BreadCrumbParentContextHelper` provides static helpers (`hasRecordContext`, `getInlineSummary`, `getPopoverFields`, `getParentStatusLine`, and the `FieldEntry` record) to extract and format parent context from a `GridTab` without requiring a ZK desktop.
+- `BreadCrumb.addPath(String label, String id, boolean clickable, GridTab gridTab)` overloads `addPath(String, String, boolean)` so existing callers keep working without changes.
+- `BreadCrumb.refreshParentContext()` updates inline summary labels and info icon visibility in place from live ancestor `GridTab` data.
+- `BreadCrumbLink` remains a direct child of the breadcrumb path layout with unchanged component IDs (`breadcrumb-<id>-<label>`), preserving `getParentLinks()`, `hasParentLink()`, and `AbstractADWindowContent.onParentRecord()`.
+- Theme styles are defined in `org.idempiere.zk.iceblue_c.theme` (`theme.css.dsp` and `adwindow.css.dsp`) and `org.idempiere.zk.breeze.theme` (`adwindow.css.dsp`) using `.adwindow-breadcrumb-summary`, `.adwindow-breadcrumb-info-btn`, and `.adwindow-breadcrumb-parent-popup*`.
+
+### Migration impact
+
+None. This change requires no Application Dictionary or database migration scripts, and existing `BreadCrumb` public method signatures and component IDs remain backward compatible.
+
+### Related tickets
+
+- [IDEMPIERE-7245](https://idempiere.atlassian.net/browse/IDEMPIERE-7245)
+
+---
+
 ## Charge-based manual cost elements
 
 **Goal:** Functional  
@@ -19513,93 +19676,6 @@ Two System Configurator keys are available to store the path:
 
 ---
 
-## Configurable zero-cost posting checks
-
-**Goal:** Functional  
-**Developer:** [Heng Sin Low](https://github.com/hengsin)  
-**Feature Ticket:** [IDEMPIERE-7223](https://idempiere.atlassian.net/browse/IDEMPIERE-7223)  
-**Version:** iDempiere 14
-
-### The problem
-
-Previously, when posting a Material Shipment (`Doc_InOut`) or Physical Inventory (`Doc_Inventory`) for a stocked Product with zero or missing cost, iDempiere only allowed posting at zero cost if a processed `M_CostDetail` record existed with `Amt = 0.00`, `Qty > 0`, and either `C_OrderLine_ID > 0` or `C_InvoiceLine_ID > 0` (introduced in [IDEMPIERE-216](https://idempiere.atlassian.net/browse/IDEMPIERE-216) and [IDEMPIERE-6600](https://idempiere.atlassian.net/browse/IDEMPIERE-6600)). For Material Receipt (`Doc_InOut`), zero cost was only allowed when a linked Purchase Order line had `PriceActual = 0`.
-
-This fixed behavior had three gaps:
-
-1. **Not configurable:** Tenants that require strict non-zero cost enforcement could not disable the zero-cost Purchase Order or Vendor Invoice fallback.
-2. **Zero-cost production not handled:** When a stocked BOM Product was produced with zero cost (`M_CostDetail` with `M_ProductionLine_ID > 0`, `Amt = 0.00`, `Qty > 0`, and `Processed = 'Y'`), subsequent Material Shipment or Physical Inventory postings failed with `No Costs for <Product>`.
-3. **Free purchase price lists not handled:** When a stocked Product was listed only on active purchase Price Lists with Standard Price (`PriceStd`) and List Price (`PriceList`) equal to `0`, Material Shipment, Physical Inventory, and Material Receipt without a Purchase Order line (for example, under Standard Costing) failed with `No Costs for <Product>` or `Resubmit - No Costs for <Product>`.
-
-### What changed
-
-Three Tenant-level System Configurator keys control how iDempiere decides whether a stocked Product with zero or missing cost can post at zero cost:
-
-1. **Zero-cost Purchase Order or Vendor Invoice check (`CHECK_ZERO_COST_PO_FOR_ZERO_COST_POSTING`):** Defaults to `Y` to preserve existing behavior. Set it to `N` to disable this check for Material Shipment and Physical Inventory. Zero-cost posting can still be allowed by the production and free purchase price list checks when those keys are `Y`. This key does not control the Material Receipt check for a linked zero-price Purchase Order line.
-2. **Zero-cost Production check (`CHECK_ZERO_COST_PRODUCTION_FOR_ZERO_COST_POSTING`):** Defaults to `N`. When set to `Y`, Material Shipment and Physical Inventory allow zero-cost posting if a processed zero-cost production cost detail (`M_ProductionLine_ID > 0`, `Amt = 0.00`, `Qty > 0`, `Processed = 'Y'`) exists for the Product.
-3. **Free purchase price list check (`CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING`):** Defaults to `N`. When set to `Y`, Material Shipment, Physical Inventory, and Material Receipt (when no Purchase Order line is linked) allow zero-cost posting if the Product has at least one active effective purchase Price List version as of the document accounting date (`DateAcct`) with both Standard Price (`PriceStd`) and List Price (`PriceList`) equal to `0`, and no active effective purchase Price List version with a positive Standard Price or List Price.
-
-#### Document posting behavior
-
-- **Material Shipment (`Doc_InOut`) and Physical Inventory (`Doc_Inventory`):** For stocked Products with zero or `null` cost, iDempiere evaluates the enabled checks in order (Purchase Order or Vendor Invoice cost detail, Production cost detail, free purchase Price List) and allows posting with zero cost on the first match.
-- **Material Receipt (`Doc_InOut`):** When costs are zero or `null`, iDempiere first checks whether the receipt line links to a Purchase Order line with `PriceActual = 0` (existing behavior). If no Purchase Order line is linked (`orderLine == null`) and `CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING` is `Y`, iDempiere checks for a free purchase Price List as of the receipt's accounting date and allows posting with zero cost when matched. A Purchase Order line with a positive price is not overridden by the free purchase Price List check. For Average PO, Average Invoice, Last PO Price, and batch-lot Standard Costing, a receipt line without a Purchase Order line fails with a required-order-line error before this check runs. Link a Purchase Order line to such receipts.
-
-### How to set it up
-
-#### Configure zero-cost posting checks
-
-1. Log in as System Administrator (to change the system-wide default) or Tenant Administrator (to override for a specific Tenant).
-2. Open the **System Configurator** window.
-3. Search for the key you want to change (for example, `CHECK_ZERO_COST_PRODUCTION_FOR_ZERO_COST_POSTING`), or create a Tenant-level record with the same **Name** (`Name`).
-4. Set **Configured Value** (`Value`) to `Y` to enable the check or `N` to disable it.
-5. Save the record and run **Cache Reset** if the server is already running.
-
-#### Configure a free purchase price list
-
-To allow zero-cost posting for a free stocked Product using `CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING`:
-
-1. Enable `CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING` (`Y`) in the **System Configurator** window.
-2. Open the **Price List** window and select or create an active purchase Price List (**Sales Price list** unchecked).
-3. Go to the **Price List** => **Version** subtab and ensure an active version exists with **Valid from** (`ValidFrom`) on or before the document's accounting date.
-4. Go to the **Price List** => **Version** => **Product Price** subtab, add the Product, and set **Standard Price** (`PriceStd`) and **List Price** (`PriceList`) to `0`.
-5. Confirm that the Product does not have a positive **Standard Price** or **List Price** on any other active effective purchase Price List version for that accounting date.
-
-### Configuration
-
-All three keys have **Configuration Level** (`ConfigurationLevel`) set to **Tenant** (`C`), so each Tenant can override the System defaults.
-
-| System Configurator key | Default | Level | What it does |
-| --- | --- | --- | --- |
-| `CHECK_ZERO_COST_PO_FOR_ZERO_COST_POSTING` | `Y` | Tenant | Checks for a processed zero-cost Purchase Order or Vendor Invoice `M_CostDetail` before failing zero-cost posting on Material Shipment and Physical Inventory. |
-| `CHECK_ZERO_COST_PRODUCTION_FOR_ZERO_COST_POSTING` | `N` | Tenant | Checks for a processed zero-cost Production `M_CostDetail` before failing zero-cost posting on Material Shipment and Physical Inventory. |
-| `CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING` | `N` | Tenant | Checks for an active effective zero-price purchase Price List (with no active effective positive purchase price) before failing zero-cost posting on Material Shipment, Material Receipt (without a Purchase Order line), and Physical Inventory. |
-
-### Technical notes
-
-- **New `DocCostHelper` utility class:** `org.idempiere.acct.doc.DocCostHelper` centralizes the zero-cost checks shared by `Doc_InOut` and `Doc_Inventory`, and can be reused by custom `Doc` implementations:
-  - `DocCostHelper.isWithZeroCost(Doc doc, MProduct product)`
-  - `DocCostHelper.isWithZeroCost(Doc doc, MProduct product, MAcctSchema as)`
-  - `DocCostHelper.isWithZeroCost(Doc doc, MProduct product, MAcctSchema as, int AD_Org_ID)`
-  - `DocCostHelper.isWithFreePurchasePriceList(Doc doc, int M_Product_ID)`
-  - `DocCostHelper.isWithFreePurchasePriceList(int AD_Client_ID, int M_Product_ID, Timestamp dateAcct, String trxName)`
-- **New `MSysConfig` constants:** `org.compiere.model.MSysConfig` defines `CHECK_ZERO_COST_PO_FOR_ZERO_COST_POSTING`, `CHECK_ZERO_COST_PRODUCTION_FOR_ZERO_COST_POSTING`, and `CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING`.
-- **Accounting schema and Organization scoping:** `DocCostHelper.isWithZeroCost` runs within `doc.getTrxName()` and scopes `M_CostDetail` queries to `C_AcctSchema_ID` when an accounting schema is available. When the Product's costing level is Organization (`MAcctSchema.COSTINGLEVEL_Organization`) and `AD_Org_ID > 0`, queries are also scoped to `AD_Org_ID`. `Doc_InOut` and `Doc_Inventory` pass `line.getAD_Org_ID()`.
-- **Effective Price List version selection:** `DocCostHelper.isWithFreePurchasePriceList` evaluates active purchase Price Lists (`IsSOPriceList = 'N'`) for the document's `AD_Client_ID` as of `TimeUtil.getDay(dateAcct)`. For each Price List, only the latest active version with `TRUNC(ValidFrom) <= date` is considered (breaking same-day ties by the highest `M_PriceList_Version_ID`). Superseded versions and future versions do not affect the result.
-
-### Migration impact
-
-Migration script `202611201645_IDEMPIERE-7223.sql` inserts the three `AD_SysConfig` records. Existing behavior is preserved by default because `CHECK_ZERO_COST_PO_FOR_ZERO_COST_POSTING` defaults to `Y`, while `CHECK_ZERO_COST_PRODUCTION_FOR_ZERO_COST_POSTING` and `CHECK_PURCHASE_PRICE_LIST_FOR_ZERO_COST_POSTING` default to `N`.
-
-One detail changes for existing installations: the `M_CostDetail` lookup is now scoped to `C_AcctSchema_ID` and, when the Product uses Organization costing level, to the line's `AD_Org_ID`. Zero-cost records from a different accounting schema or Organization no longer permit zero-cost posting in another schema or Organization.
-
-### Related tickets
-
-- [IDEMPIERE-7223](https://idempiere.atlassian.net/browse/IDEMPIERE-7223)
-- [IDEMPIERE-6600](https://idempiere.atlassian.net/browse/IDEMPIERE-6600)
-- [IDEMPIERE-216](https://idempiere.atlassian.net/browse/IDEMPIERE-216)
-- Pull Request: [#3484](https://github.com/idempiere/idempiere/pull/3484)
-
----
-
 ## Customization of email sent when server starts
 
 **Goal:** Technical  
@@ -19684,6 +19760,66 @@ This preference:
 - preserves the existing behavior by default, ensuring full backward compatibility.
 
 This enhancement reduces unnecessary clicks and improves usability for maintenance windows where Detail tabs generally contain a single record.
+
+---
+
+## Close depreciation by accounting schema
+
+Use the Post Depreciation Entry window to close depreciation for one Accounting Schema while earlier expenses remain pending in another schema.
+
+**Goal:** Functional  
+**Developer:** [Carlo Gonzalez](https://github.com/Carl0gonzalez)  
+**Feature Ticket:** [IDEMPIERE-7235](https://idempiere.atlassian.net/browse/IDEMPIERE-7235)  
+**Version:** iDempiere 14
+
+### The problem
+
+When an asset had depreciation in several Accounting Schemas, an earlier unprocessed expense in one schema could block completion in another schema. This could happen after retiring a schema if it still held pending expenses.
+
+### What changed
+
+- Post Depreciation Entry checks earlier pending expenses for the same Asset, Posting Type and Accounting Schema. An earlier pending expense in that schema still blocks completion.
+- An inactive Accounting Schema cannot be used to complete a depreciation entry or process an individual depreciation expense.
+- **Update depreciation** skips workfiles for inactive Accounting Schemas and leaves their pending expenses in place. For a single workfile marked for depreciation, the process reports when its Accounting Schema is inactive. A workfile with **Depreciate** cleared returns `Processed #0`. With **All Assets** selected, the result shows only the number of workfiles rebuilt.
+- Asset Addition, Asset Transfer and Asset Disposal continue to check earlier pending depreciation across Accounting Schemas.
+
+### Close depreciation for an active schema
+
+1. Open the Post Depreciation Entry window.
+2. Select the active Accounting Schema and the Posting Type. Set **Account Date** to a date in the month you intend to close, then save.
+3. Verify the **Period** derived from **Account Date** and confirm that it is open for the document type and Organization. When a new entry is saved, it picks up unlinked expenses for the same Accounting Schema, month, Tenant and Organization. These can include several Posting Types. In the **Records** tab, verify that every selected expense is active and belongs in this close. Check the **Posting Type** on each line against the header, which supplies the Posting Type for the accounting entries.
+4. Run **Complete** (`CO`). When the document posts, review the accounting entries in the schema selected on the document.
+5. If completion reports an earlier pending expense, check previous periods for the same asset, schema and posting type.
+
+#### Handle mixed posting types
+
+The **Records** tab is read-only in the standard window, so you cannot unlink an individual expense there. Changing **Posting Type** on the header does not filter the lines. Deleting and recreating the entry for the same Organization, Accounting Schema and month can select the same expenses again.
+
+If any expense belongs to another close, leave the entry as a draft. Ask the accounting administrator to review the affected depreciation workfiles and correct the source of any unintended expenses before you retry. If the different Posting Types are intentional and still share the same selection criteria, the standard window cannot close just one Posting Type. If correcting the workfiles regenerates intended expenses, follow [Select the regenerated expenses](#select-the-regenerated-expenses) before retrying.
+
+### Rebuild depreciation after an Asset Addition
+
+If an Asset Addition or its reversal changes the cost of an existing Asset while an Accounting Schema is inactive, iDempiere deactivates affected pending depreciation expenses from the workfile's current period onward. Reactivating the schema leaves those expenses inactive.
+
+1. Reactivate the Accounting Schema.
+2. Before creating or completing an entry, rebuild every affected workfile whose expenses can be selected for the close. In **Asset => Asset Balances**, select each affected Asset's balance for the Accounting Schema and run **Update depreciation** on that workfile. Include all affected workfiles for the entry's Tenant, Organization, Accounting Schema and month, including workfiles for another Posting Type whose expenses can be selected.
+3. Follow [Select the regenerated expenses](#select-the-regenerated-expenses) for the month you intend to close.
+
+#### Select the regenerated expenses
+
+Saving an unchanged draft or running **Complete** (`CO`) keeps its current selection. To pick up regenerated expenses that are unlinked, save a new entry.
+
+Before completing an existing or new entry, check **Records** for all expenses intended for that entry and verify that every selected line is active and belongs in the close. If an inactive expense is still selected after rebuilding, leave the entry as a draft and review the expense's workfile and its current period before retrying.
+
+- **If no draft exists for the close**, create an entry using [Close depreciation for an active schema](#close-depreciation-for-an-active-schema). Use the Tenant, Organization and Accounting Schema of the workfiles being closed, and set **Account Date** for the intended month. Verify that the regenerated expenses are present in **Records** before completing.
+- **If a draft exists**, check its **Records** tab for the regenerated expenses and verify the **Posting Type** on each line. Complete the existing draft and stop here if it contains every intended expense and every selected line belongs in this close. If it contains unintended expenses, follow [Handle mixed posting types](#handle-mixed-posting-types) before completing either entry.
+- **If the existing draft is missing regenerated expenses**, either complete and post its remaining lines separately if every line belongs in this close, or delete the draft to release its linked expenses. Delete an empty draft as well. If intended expenses remain unposted, save a replacement **Post Depreciation Entry** with the same **Organization**, **Accounting Schema**, **Posting Type** and **Account Date** as the original draft. Check that **Records** contains the regenerated expenses and any released expenses intended for the close. Complete the replacement only if every selected line belongs in this close.
+
+### Migration impact
+
+No database schema change or data migration is required.
+
+See the [Fixed Assets overview](/docs/new-features/v1.0/fixed-assets).
 
 ---
 
@@ -21023,6 +21159,75 @@ Otherwise, a new AD_Session is created.
 **Important Notes**
 - The Web Session Logic must evaluate to a stable value to benefit from reuse.
 - If the expression changes between executions, a new session will be created.
+
+---
+
+## Searchable record switcher
+
+**Goal:** User Experience  
+**Developer:** [Heng Sin Low](https://github.com/hengsin)  
+**Feature Ticket:** [IDEMPIERE-7253](https://idempiere.atlassian.net/browse/IDEMPIERE-7253)  
+**Version:** iDempiere 14
+
+### The problem
+
+When working in Form View on a tab with multiple loaded records, moving from one record to a non-adjacent record requires either clicking the Next and Previous buttons repeatedly, toggling back to Grid View and re-finding the row, or running a new Find query. This slows down review and data-entry workflows, especially on tabs with a left tree view or many columns.
+
+### What changed
+
+A searchable record switcher popup is now available directly from the AD Window breadcrumb bar. A dropdown button (`BtnRecordSwitcher`) sits next to the record counter (`current / total`), leaving the record counter click behavior unchanged for opening the Record Info ("Who") dialog.
+
+Key capabilities:
+
+- **Quick open:** Click the dropdown button next to the record counter or press `Alt+J`.
+- **Instant substring filter:** Type any text in the auto-focused input box to filter the currently loaded records in real time. Matching is case-insensitive across the row number, title, subtitle, and document status label.
+- **Direct row jump:** Type `#` followed by a 1-based row number (for example, `#15`) and press `Enter` to jump directly to that row.
+- **Keyboard navigation:** Use `Up` and `Down` arrow keys to move through results, `Enter` to navigate to the highlighted record, and `Esc` to close the popup and return focus to the last active field.
+- **Compact record summary:** Each item displays the 1-based row number, a title, an optional Document Status (`DocStatus`) badge, and a subtitle. Inactive records (`IsActive = N`) are visually dimmed.
+- **Safe navigation:** Selecting a record saves pending changes through the standard save-and-navigate flow before moving to the target row.
+- **Works across layouts:** Because the switcher is anchored to the breadcrumb bar, it works in Form View, Grid View, tabs with a left tree view, and narrow or mobile viewports.
+
+#### How record summaries are built
+
+- **Title:** Built from the table's identifier columns (`MTable.getIdentifierColumns()`), separated by ` - `. If a table has no eligible identifier columns on the tab, the first visible grid column is used.
+- **Subtitle:** Built from up to three additional visible grid columns, separated by ` · `. If the user has saved a grid layout in `AD_Tab_Customization` (`MTabCustomization`), that column order is respected; otherwise the tab's default grid sequence (`SeqNoGrid`) is used.
+- **Field formatting and security:** Lookup values show their display text, dates and numbers use their display format, hidden fields (via display logic) are omitted, encrypted and obscured fields are excluded from summaries and search, and displayed title and subtitle segments are truncated to 60 characters while full text remains searchable.
+- **Result cap and non-blocking filter:** Up to 50 items are rendered at a time to keep the popup fast on large result sets. Filtering scans only rows already loaded in memory (`GridTable.isRowLoaded(int)`) so it does not block on background loading or virtual-table database fetches. When unfiltered and more than 50 rows are loaded, the popup opens on the 50-row window containing the current record. The footer shows the number of displayed and matching rows.
+
+#### Availability
+
+The switcher button and `Alt+J` shortcut are enabled automatically whenever the active tab has more than one loaded row and is not a sort tab. No Application Dictionary or System Configurator setup is required.
+
+### How to use it
+
+1. Open any window that has more than one loaded record (for example, the Business Partner or Sales Order window).
+2. Click the dropdown button next to the record counter (`1 / N`) in the breadcrumb bar, or press `Alt+J`.
+3. Type text to filter the loaded records, or type `#` and a row number (such as `#10`) to jump to a specific row.
+4. Use the `Up` and `Down` arrow keys to highlight a record and press `Enter`, or click a record to navigate to it.
+5. Press `Esc` to close the popup without changing the current record.
+
+![Searchable record switcher](/img/docs/new-features/v14/searchable-record-switcher.png)
+
+### Technical notes
+
+The feature adds the following classes and methods in `org.adempiere.ui.zk`:
+
+- `org.compiere.model.GridTable.isRowLoaded(int)`: Checks whether a row is loaded in memory without blocking on background loading or triggering a virtual buffer database fetch.
+- `org.adempiere.webui.adwindow.RecordSummaryBuilder`: Builds and caches `RecordSummary` entries from a `GridTab`, evaluates `#N` row jumps via `parseDirectRowJump(String)`, and filters loaded rows via `filter(String, int)`.
+- `org.adempiere.webui.adwindow.RecordSwitcherPopup`: ZK `Popup` component anchored to the breadcrumb switcher button with filter input, keyboard navigation, and match count footer.
+- `BreadCrumb.openRecordSwitcher()`: Opens the switcher popup for the active `GridTab`.
+- `AbstractADWindowContent.onRecordNavigate(GridTab, int, Callback<Boolean>)`: Runs `saveAndNavigate` before navigating the target `GridTab` to the requested row index.
+- `AdempiereWebUI`: Registers `@j` (`Alt+J`) on the global `Keylistener`.
+
+Theme styles for the button, popup, and item states (`.breadcrumb-switcher-btn`, `.record-switcher-*`, `.record-card-*`) are included in both the `iceblue_c` and `breeze` themes (`adwindow.css.dsp`).
+
+### Migration impact
+
+None. The feature requires no Application Dictionary changes or migration scripts, and existing breadcrumb navigation and Record Info ("Who") behavior remain unchanged.
+
+### Related tickets
+
+- [IDEMPIERE-7253](https://idempiere.atlassian.net/browse/IDEMPIERE-7253)
 
 ---
 
@@ -25162,6 +25367,30 @@ Maintainer: [Carlos Ruiz](https://github.com/CarlosRuiz-globalqss)
 Strategy: Integration of bug fixes, and some non-disruptive features
 
 Schedule: A new release is prepared approximately every 1 or 2 weeks
+
+### 2026-12-20 {#2026-12-20}
+
+- [IDEMPIERE-6796](https://idempiere.atlassian.net/browse/IDEMPIERE-6796) Find Advanced must not show Hidden tabs [(#3500)](https://github.com/idempiere/idempiere/pull/3500)
+- [IDEMPIERE-6820](https://idempiere.atlassian.net/browse/IDEMPIERE-6820) Add multi tenant support to SSO [(#3485)](https://github.com/idempiere/idempiere/pull/3485)
+- [IDEMPIERE-6903](https://idempiere.atlassian.net/browse/IDEMPIERE-6903) InvoiceCreditMemo process: should not block if previous credit memo is reversed [(#3196)](https://github.com/idempiere/idempiere/pull/3196)
+- [IDEMPIERE-6939](https://idempiere.atlassian.net/browse/IDEMPIERE-6939) Line number is created as 0 when choosing multiple product in Commission Line [(#3501)](https://github.com/idempiere/idempiere/pull/3501)
+- [IDEMPIERE-6987](https://idempiere.atlassian.net/browse/IDEMPIERE-6987) Reversal_ID and ReversalLine_ID must not be automatically copied [(#3517)](https://github.com/idempiere/idempiere/pull/3517)
+- [IDEMPIERE-7140](https://idempiere.atlassian.net/browse/IDEMPIERE-7140) BP Info behaves weird in Drop Ship Business Partner on Purchase Order [(#3465)](https://github.com/idempiere/idempiere/pull/3465)
+- [IDEMPIERE-7182](https://idempiere.atlassian.net/browse/IDEMPIERE-7182) Session cookie names from web.xml are ignored on Jetty 12 [(#3434)](https://github.com/idempiere/idempiere/pull/3434)
+- [IDEMPIERE-7195](https://idempiere.atlassian.net/browse/IDEMPIERE-7195) 2Pack - Improve Package Install logging and error status handling (FHCA-8891) [(#3494)](https://github.com/idempiere/idempiere/pull/3494)
+- [IDEMPIERE-7196](https://idempiere.atlassian.net/browse/IDEMPIERE-7196) Fix display of foreign key parameters in scheduler [(#3467)](https://github.com/idempiere/idempiere/pull/3467)
+- [IDEMPIERE-7211](https://idempiere.atlassian.net/browse/IDEMPIERE-7211) Physical Inventory reversal moves no stock when the original line had QtyBook = 0 [(#3499)](https://github.com/idempiere/idempiere/pull/3499)
+- [IDEMPIERE-7222](https://idempiere.atlassian.net/browse/IDEMPIERE-7222) MShipperFacade ignores M_ShippingProcessor_ID and IsActive when looking up C_BP_ShippingAcct account and meter values [(#3483)](https://github.com/idempiere/idempiere/pull/3483)
+- [IDEMPIERE-7223](https://idempiere.atlassian.net/browse/IDEMPIERE-7223) Make zero-cost posting checks configurable via SysConfig and support zero-cost production and free purchase price list in Doc_InOut and Doc_Inventory [(#3484)](https://github.com/idempiere/idempiere/pull/3484) [(#3535)](https://github.com/idempiere/idempiere/pull/3535)
+- [IDEMPIERE-7226](https://idempiere.atlassian.net/browse/IDEMPIERE-7226) Notify user on failed MFA [(#3486)](https://github.com/idempiere/idempiere/pull/3486)
+- [IDEMPIERE-7228](https://idempiere.atlassian.net/browse/IDEMPIERE-7228) Zk Web Client: Hardening, reliability, and performance improvements for WebSocket server push [(#3488)](https://github.com/idempiere/idempiere/pull/3488)
+- [IDEMPIERE-7229](https://idempiere.atlassian.net/browse/IDEMPIERE-7229) NPE in MLookup.Loader.logLookup for Process Parameter Lookups [(#3489)](https://github.com/idempiere/idempiere/pull/3489)
+- [IDEMPIERE-7232](https://idempiere.atlassian.net/browse/IDEMPIERE-7232) TimeZoneDataBaseVersionChecker.init: Time zone data version mismatch detected [(#3492)](https://github.com/idempiere/idempiere/pull/3492)
+- [IDEMPIERE-7235](https://idempiere.atlassian.net/browse/IDEMPIERE-7235) Scope depreciation processing to its accounting schema [(#3512)](https://github.com/idempiere/idempiere/pull/3512)
+- [IDEMPIERE-7239](https://idempiere.atlassian.net/browse/IDEMPIERE-7239) Doc_Inventory ignores C_ConversionType_ID and lacks null check when converting cost adjustment amount to accounting schema currency [(#3502)](https://github.com/idempiere/idempiere/pull/3502)
+- [IDEMPIERE-7255](https://idempiere.atlassian.net/browse/IDEMPIERE-7255) MProduction.isBom doesn't check if the BOM is verified [(#3516)](https://github.com/idempiere/idempiere/pull/3516)
+- [IDEMPIERE-7259](https://idempiere.atlassian.net/browse/IDEMPIERE-7259) Restrict some windows for advanced roles [(#3525)](https://github.com/idempiere/idempiere/pull/3525)
+- Update SECURITY.md with the new security report process [(#3497)](https://github.com/idempiere/idempiere/pull/3497)
 
 ### 2026-11-20 {#2026-11-20}
 
